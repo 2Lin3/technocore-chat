@@ -191,7 +191,7 @@ def test_a_second_writer_cannot_consume_the_first_writers_staging_file(
     """
     import store
 
-    real_replace = os.replace
+    real_replace = store.platform_lock.replace
     raced = []
 
     def replace_with_a_racing_writer(src, dst):
@@ -200,7 +200,7 @@ def test_a_second_writer_cannot_consume_the_first_writers_staging_file(
             store._write_note_count(tmp_path, 7, 70)
         return real_replace(src, dst)
 
-    monkeypatch.setattr(store.os, "replace", replace_with_a_racing_writer)
+    monkeypatch.setattr(store.platform_lock, "replace", replace_with_a_racing_writer)
     store._write_note_count(tmp_path, 3, 30)
 
     assert raced, "premise: the racing write ran inside the first writer's window"
@@ -217,7 +217,7 @@ def test_a_second_writer_cannot_consume_the_first_writers_staging_file(
     def failing_replace(src, dst):
         raise OSError("replace failed")
 
-    monkeypatch.setattr(store.os, "replace", failing_replace)
+    monkeypatch.setattr(store.platform_lock, "replace", failing_replace)
     with pytest.raises(OSError):
         store._write_note_count(tmp_path, 9, 90)
     assert not list(tmp_path.glob("*.tmp")), "a failed write must not strand its staging file"

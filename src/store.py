@@ -14,6 +14,7 @@ import hashlib
 import os
 import re
 import tempfile
+import threading
 import time
 import unicodedata
 from collections import OrderedDict
@@ -30,6 +31,8 @@ import didkey
 import platform_lock
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_WINDOWS = os.name == "nt"
+_LOCK_STATE = threading.local()
 
 MAX_TEXT_CHARS = 4096
 MAX_VALUE_CHARS = 8192
@@ -573,19 +576,82 @@ def _prune(d: Path | str) -> bool:
     return empty
 
 
+def _lock_path(target: Path) -> Path:
+    return target.with_suffix(target.suffix + ".lock")
+
+
+def _held_locks() -> dict[str, int]:
+    held = getattr(_LOCK_STATE, "held", None)
+    if held is None:
+        held = {}
+        _LOCK_STATE.held = held
+    return held
+
+
 @contextmanager
 def _locked(target: Path):
     """Exclusive lock held on a sidecar file, so compaction can replace the data
     file inode without writers holding a lock on the orphan."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    lock = target.with_suffix(target.suffix + ".lock")
-    with open(lock, "a+b") as lf:
-        platform_lock.acquire(lf)
-        config._dbg(2, "flock", path=target.name)
+    lock = _lock_path(target)
+    key = os.path.abspath(lock)
+    held = _held_locks()
+    if key in held:
+        held[key] += 1
         try:
             yield
         finally:
-            platform_lock.release(lf)
+            held[key] -= 1
+        return
+    with open(lock, "a+b") as lf:
+        platform_lock.acquire(lf)
+        held[key] = 1
+        try:
+            config._dbg(2, "flock", path=target.name)
+            yield
+        finally:
+            try:
+                platform_lock.release(lf)
+            finally:
+                del held[key]
+
+
+@contextmanager
+def _open_read(path: Path, coordinator: Path | None = None):
+    try:
+        file = platform_lock.open_read(path)
+    except FileNotFoundError as missing:
+        if not _WINDOWS:
+            raise
+        lock = _lock_path(coordinator if coordinator is not None else path)
+        if os.path.abspath(lock) in _held_locks():
+            raise
+        try:
+            file = platform_lock.open_read(path)
+        except FileNotFoundError:
+            try:
+                lock_file = open(lock, "r+b")
+            except FileNotFoundError:
+                raise missing from None
+            with lock_file:
+                platform_lock.acquire(lock_file)
+                try:
+                    file = platform_lock.open_read(path)
+                finally:
+                    platform_lock.release(lock_file)
+    try:
+        yield file
+    finally:
+        file.close()
+
+
+def _read_bytes(path: Path, coordinator: Path | None = None) -> bytes:
+    with _open_read(path, coordinator) as file:
+        return file.read()
+
+
+def _read_text(path: Path, coordinator: Path | None = None) -> str:
+    return _read_bytes(path, coordinator).decode("utf-8")
 
 
 def _replace(path: Path, data: bytes, fsync: bool = False) -> None:
@@ -600,10 +666,11 @@ def _replace(path: Path, data: bytes, fsync: bool = False) -> None:
     Unique per *writer* rather than per process: sync handlers overlap in the thread pool, so
     a pid alone still collides inside one worker.
 
-    Uniqueness rather than a lock, because the writers that meet here are deliberately
-    unlocked — `_note_totals` persists a rebuild without one and `_reap` rewrites the count
-    from its walk — and serialising them would need a single lock spanning every count file
-    in the store, on the read path the count file exists to keep cheap.
+    Same-destination writes are serialised before reaching this function: by the target
+    sidecar for rooms, notes, counters, snapshots and usage, or by the global create gate
+    for note counts. Unique staging still prevents writers in different lock domains — and
+    older callers outside those domains — from consuming one another's temporary file.
+    `platform_lock.replace` documents the same-destination precondition.
 
     Every non-append write in the core comes through here — counters, both note counts, the
     usage gauge, the snapshot ring, a note's own value, and a compacted room. Only the last
@@ -625,7 +692,14 @@ def _replace(path: Path, data: bytes, fsync: bool = False) -> None:
             if fsync:  # compaction only: see the knob, which never applied to this one
                 f.flush()
                 os.fsync(f.fileno())
-        os.replace(tmp, path)
+        backup = platform_lock.replace(tmp, path)
+        if _WINDOWS:
+            try:
+                os.utime(_lock_path(path), None)
+            except OSError:
+                pass
+        if backup is not None:
+            config._dbg(1, "replace_backup_left", path=str(backup))
     except BaseException:
         Path(tmp).unlink(missing_ok=True)  # never leave a stray: rmdir needs the dir empty
         raise
@@ -649,7 +723,7 @@ def counters(root: Path) -> dict:
     """The lifetime counters, with every key present. Read without the lock: the file is
     replaced atomically, so a reader either sees the old bytes or the new ones."""
     try:
-        data = orjson.loads((root / COUNTERS_FILE).read_bytes())
+        data = orjson.loads(_read_bytes(root / COUNTERS_FILE))
     except (OSError, ValueError):
         data = {}
     if not isinstance(data, dict):
@@ -746,8 +820,8 @@ def read_messages(root: Path, room: str, limit: int = 50, since: int | None = No
     # advancing past records nobody can read any more, or an expired room would reuse seqs.
     cutoff = _cutoff(room)
     out: list[dict] = []
-    if path.exists():
-        with path.open("rb") as f:
+    try:
+        with _open_read(path) as f:
             for raw in reverse_lines(f):
                 rec = _parse(raw)
                 if rec is None:
@@ -759,6 +833,8 @@ def read_messages(root: Path, room: str, limit: int = 50, since: int | None = No
                 out.append(rec)
                 if len(out) >= limit:
                     break
+    except FileNotFoundError:
+        pass
     out.reverse()
     return {
         "room": room,
@@ -771,13 +847,14 @@ def read_messages(root: Path, room: str, limit: int = 50, since: int | None = No
 
 def last_seq(root: Path, room: str) -> int:
     path = room_path(root, room)
-    if not path.exists():
+    try:
+        with _open_read(path) as f:
+            for raw in reverse_lines(f, max_bytes=65536):
+                rec = _parse(raw)
+                if rec is not None:
+                    return rec["seq"]
+    except FileNotFoundError:
         return 0
-    with path.open("rb") as f:
-        for raw in reverse_lines(f, max_bytes=65536):
-            rec = _parse(raw)
-            if rec is not None:
-                return rec["seq"]
     return 0
 
 
@@ -803,8 +880,8 @@ def room_window(root: Path, room: str) -> tuple[int, list[str]]:
     nicks: list[str] = []
     top = 0
     path = room_path(root, room)
-    if path.exists():
-        with path.open("rb") as f:
+    try:
+        with _open_read(path) as f:
             for raw in reverse_lines(f, max_bytes=WINDOW_BYTES):
                 rec = _parse(raw)
                 if rec is None:
@@ -814,6 +891,8 @@ def room_window(root: Path, room: str) -> tuple[int, list[str]]:
                 nicks.append(str(rec.get("from", "")))
                 if len(nicks) >= WINDOW_MESSAGES:
                     break
+    except FileNotFoundError:
+        pass
     return top, nicks
 
 
@@ -1254,7 +1333,8 @@ def _reap(root: Path) -> None:
     # bought because the alternative is walking it on every append instead.
     try:
         used = _scan(root / "rooms", ".jsonl", sized=True)[1]
-        _replace(root / USAGE_FILE, str(used).encode())
+        with _locked(root / USAGE_FILE):
+            _replace(root / USAGE_FILE, str(used).encode())
     except OSError:
         pass  # a missing usage file reads as no pressure, which fails open, not closed
     _reconcile_note_count(root)
@@ -1276,7 +1356,7 @@ def snapshots(root: Path) -> list[dict]:
     `service_stats` returns. A torn last line costs that one sample, never the history."""
     out = []
     try:
-        lines = (root / SNAPSHOTS_FILE).read_text(encoding="utf-8").splitlines()
+        lines = _read_text(root / SNAPSHOTS_FILE).splitlines()
     except (OSError, ValueError):
         return out
     for line in lines:
@@ -1457,7 +1537,9 @@ def _ns_totals(d: Path) -> tuple[int, int]:
     return _scan(d, ".txt", sized=True)
 
 
-def _note_totals(d: Path, rebuild=_count_notes, persist: bool = False) -> tuple[int, int]:
+def _note_totals(
+    d: Path, rebuild=_count_notes, persist: bool = False, coordinator: Path | None = None
+) -> tuple[int, int]:
     """(notes, bytes) without walking — or by walking, when the file cannot be trusted.
 
     The same file in two places, because the two caps have the same shape: `d` is the store
@@ -1481,7 +1563,7 @@ def _note_totals(d: Path, rebuild=_count_notes, persist: bool = False) -> tuple[
     possible walk, so there is nothing to cache.
     """
     try:
-        count, size = (d / NOTES_FILE).read_text(encoding="utf-8").split()
+        count, size = _read_text(d / NOTES_FILE, coordinator).split()
         if int(count) >= 0 and int(size) >= 0:
             return int(count), int(size)
     except (OSError, ValueError):
@@ -1497,7 +1579,7 @@ def _note_totals(d: Path, rebuild=_count_notes, persist: bool = False) -> tuple[
 
 def _note_count(root: Path) -> int:
     """The count half, which is the half the cap is enforced against."""
-    return _note_totals(root)[0]
+    return _note_totals(root, coordinator=root / ".notes-create")[0]
 
 
 def _count_new_note(root: Path, ns_dir: Path, size: int, delta: int) -> None:
@@ -1515,9 +1597,9 @@ def _count_new_note(root: Path, ns_dir: Path, size: int, delta: int) -> None:
     corrected by the next reap, like everything else here.
     """
     with _locked(root / NOTES_FILE):
-        count, used = _note_totals(root)
+        count, used = _note_totals(root, coordinator=root / ".notes-create")
         _write_note_count(root, max(0, count + delta), max(0, used + size * delta))
-        ns_count, ns_used = _note_totals(ns_dir, _ns_totals)
+        ns_count, ns_used = _note_totals(ns_dir, _ns_totals, coordinator=root / ".notes-create")
         _write_note_count(ns_dir, max(0, ns_count + delta), max(0, ns_used + size * delta))
 
 
@@ -1540,7 +1622,7 @@ def room_bytes_used(root: Path) -> int:
     the first write runs a reap and establishes the real figure.
     """
     try:
-        return int((root / USAGE_FILE).read_text(encoding="utf-8").strip() or 0)
+        return int(_read_text(root / USAGE_FILE).strip() or 0)
     except (OSError, ValueError):
         return 0
 
@@ -1627,7 +1709,10 @@ def _check_note_capacity(root: Path, ns_dir: Path, path: Path) -> None:
     # The namespace directory, passed in rather than taken from the note: `path.parent` is the
     # key's bucket now, and counting that would both compare the cap against ~1 note and drop
     # the namespace's `.notes-count` two levels below where every other reader looks for it.
-    if _note_totals(ns_dir, _ns_totals, persist=True)[0] >= MAX_NOTES_PER_NS:
+    if (
+        _note_totals(ns_dir, _ns_totals, persist=True, coordinator=root / ".notes-create")[0]
+        >= MAX_NOTES_PER_NS
+    ):
         raise _at_capacity(MAX_NOTES_PER_NS, "note")
     _check_note_total(root)
 
@@ -1741,8 +1826,6 @@ def _last_nonce(root: Path, room: str, did: str) -> int | None:
     would be the one piece of unbounded state on a service whose whole design is bounded.
     """
     path = room_path(root, room)
-    if not path.exists():
-        return None
     # Reject on bytes before parsing. This is a predicate scan, not a tail read: when the DID
     # has not posted recently, every record in the budget is parsed only to be discarded, and
     # that is most signed writes on a busy room. A false positive — the DID quoted in message
@@ -1755,13 +1838,16 @@ def _last_nonce(root: Path, room: str, did: str) -> int | None:
     # second scan of every line — 2.1 ms -> 3.7 ms against a 4.1 ms baseline, i.e. most of
     # what this buys — to cover files this store did not write, so it stays out of the loop.
     did_b = did.encode()
-    with path.open("rb") as f:
-        for raw in reverse_lines(f):
-            if did_b not in raw:
-                continue
-            rec = _parse(raw)
-            if rec is not None and rec.get("from") == did and isinstance(rec.get("nonce"), int):
-                return rec["nonce"]
+    try:
+        with _open_read(path) as f:
+            for raw in reverse_lines(f):
+                if did_b not in raw:
+                    continue
+                rec = _parse(raw)
+                if rec is not None and rec.get("from") == did and isinstance(rec.get("nonce"), int):
+                    return rec["nonce"]
+    except FileNotFoundError:
+        return None
     return None
 
 
@@ -1920,7 +2006,10 @@ def note_set(
     # strictly before `_locked(path)` is entered, so a refusal never leaves a sidecar lock
     # or a namespace directory behind either way. What this call is actually worth is
     # shedding a full store's worth of refusals without queueing for the gate first.
-    if not path.exists():
+    # On Windows the unsynchronised count read can hold `.notes-count` open just as a
+    # concurrent creator atomically replaces it. The authoritative check below already
+    # runs inside the global create gate, so skip this optional fast rejection there.
+    if not path.exists() and not _WINDOWS:
         _check_note_total(root)
     with (
         _create_gate(
@@ -1932,7 +2021,10 @@ def note_set(
         _locked(path),
     ):
         if expect_absent or expect is not None:
-            current = path.read_text(encoding="utf-8") if path.exists() else None
+            try:
+                current = _read_text(path)
+            except FileNotFoundError:
+                current = None
             if expect_absent and current is not None:
                 config._dbg(2, "cas_conflict", ns=ns, key=key, found="exists")
                 raise StoreConflictError(f"note {ns}/{key} already exists", current)
@@ -1954,7 +2046,10 @@ def note_set(
 
 def note_get(root: Path, ns: str, key: str) -> str | None:
     path = note_path(root, ns, key)
-    return path.read_text(encoding="utf-8") if path.exists() else None
+    try:
+        return _read_text(path)
+    except FileNotFoundError:
+        return None
 
 
 def topic(root: Path, room: str) -> str | None:
@@ -1996,7 +2091,7 @@ def note_stats(root: Path) -> dict:
     refused against. Exactness would cost a lock on the note-write path to sharpen a
     display figure.
     """
-    total, size = _note_totals(root)
+    total, size = _note_totals(root, coordinator=root / ".notes-create")
     # Both caps: the global one a write is refused against, and what one namespace may
     # hold — published because CHAT_MAX_NOTES_PER_NS makes the second per-deployment, and
     # an operator who raised it has nowhere else to read back what the service took.
