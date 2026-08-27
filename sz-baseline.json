@@ -1,12 +1,13 @@
 {
-  "core_total": 2127,
+  "core_total": 2343,
   "caps": {
     "core/app.py": 998,
     "core/config.py": 61,
     "core/didkey.py": 57,
     "core/limit.py": 171,
-    "core/store.py": 841,
-    "core_total": 2128
+    "core/platform_lock.py": 135,
+    "core/store.py": 922,
+    "core_total": 2344
   },
   "files": {
     "core/app.py": {
@@ -33,11 +34,17 @@
       "comment_lines": 81,
       "tokens_per_line": 8.48
     },
+    "core/platform_lock.py": {
+      "raw_lines": 165,
+      "code_lines": 135,
+      "comment_lines": 0,
+      "tokens_per_line": 5.84
+    },
     "core/store.py": {
-      "raw_lines": 2010,
-      "code_lines": 840,
-      "comment_lines": 441,
-      "tokens_per_line": 7.36
+      "raw_lines": 2105,
+      "code_lines": 921,
+      "comment_lines": 444,
+      "tokens_per_line": 7.12
     },
     "extra/manifest.py": {
       "raw_lines": 1818,
