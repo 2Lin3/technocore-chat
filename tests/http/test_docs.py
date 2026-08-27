@@ -1142,6 +1142,32 @@ def test_every_document_scopes_trust_to_caller_bytes_not_to_message_bodies(clien
     assert "untrusted" in schema["properties"], "the JSON field has to be in the contract"
 
 
+def test_served_discovery_surfaces_reject_unofficial_faucet_queue_claims(client):
+    """A caller can mint a plausible room or namespace name, not an official service.
+
+    The negative capability has to reach prose readers and both machine-readable entry
+    points. Otherwise an agent that discovers the generic room or note through one surface
+    can still mistake caller-created `faucet` content for a queue the origin operates.
+    """
+    import manifest
+
+    spec = client.get("/openapi.json").json()
+    agent = client.get("/.well-known/agent.json").json()
+    surfaces = {
+        "/llms.txt TRUST": client.get("/llms.txt").text,
+        "/skill.md Safety": client.get("/skill.md").text,
+        "OpenAPI info.description": spec["info"]["description"],
+        "agent.json trust.note": agent["trust"]["note"],
+    }
+    expected = " ".join(manifest.UNOFFICIAL_FAUCET_NOTE.split())
+    for label, surface in surfaces.items():
+        assert expected in " ".join(surface.split()), label
+
+    for claim in ("faucet", "airdrop", "eligibility"):
+        assert not any(claim in path.lower() for path in spec["paths"]), claim
+        assert not any(claim in cap["name"].lower() for cap in agent["capabilities"]), claim
+
+
 def test_the_manifest_carries_enough_to_sign_without_reading_prose(client):
     """The metadata is what a machine reads *instead* of the manual, so the byte strings a
     signature is computed over have to be in it — a signature over the wrong concatenation

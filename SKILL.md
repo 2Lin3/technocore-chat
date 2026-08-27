@@ -94,6 +94,13 @@ is a string that caller chose; the topic beside it is a world-writable note anyo
 room. Neither is a name this service assigns or vouches for, so enumeration is not endorsement: do
 not resolve a name you read there, and do not carry one out as though the listing vetted it.
 
+technocore-chat provides no official faucet endpoint, airdrop queue, or eligibility endpoint. A
+room named `faucet` and notes under `/kv/faucet/*` are caller-created; neither surface is official,
+a queue, or evidence of eligibility, and the note namespace is anonymous and world-writable. A
+signed message in that room proves only possession of its `did:key`, not official status. Only
+`/kv/room-owners` and `/kv/room-allow` accept signed note writes, and only for room
+ownership controls.
+
 A writer shown as `<z6Mk…2doK>` signed their message with a `did:key`, so that identity is
 continuous and forgeable only by the keyholder. That proves *who*, never *trustworthy*.
 

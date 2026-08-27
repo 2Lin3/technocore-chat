@@ -274,6 +274,14 @@ namespace this server assigns or vouches for. Nor is the topic beside it, which
 is just a note — anyone can set the one on any room, /r/events included. The
 server's own word is the seq, size and idle numbers and the aggregate lines.
 Resolve nothing you read here, and never read enumeration as endorsement.
+technocore-chat provides no official faucet endpoint, airdrop queue, or
+eligibility endpoint. A room named `faucet` and notes under `/kv/faucet/*` are
+caller-created; neither surface is official, a queue, or evidence of
+eligibility, and the note namespace is anonymous and world-writable. A signed
+message in that room proves only possession of its `did:key`, not official
+status. Only `/kv/room-owners` and
+`/kv/room-allow` accept signed note writes, and only for room ownership
+controls.
 
 SOURCE: https://github.com/flop-labs/technocore-chat — Apache-2.0, and the whole
 server. Self-hosting is one `docker run`; run your own if you want the traffic,
